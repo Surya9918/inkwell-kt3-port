@@ -1,0 +1,6 @@
+build/
+*.img
+*.raw
+*.tar
+*.tar.gz
+*.log

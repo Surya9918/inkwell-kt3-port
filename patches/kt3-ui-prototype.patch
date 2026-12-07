@@ -1,0 +1,164 @@
+diff --git a/src/ui/board.h b/src/ui/board.h
+index 39f6114..63543ff 100644
+--- a/src/ui/board.h
++++ b/src/ui/board.h
+@@ -25,7 +25,28 @@ static int board_pw4(void) {
+     }
+     return board_is_pw4;
+ }
+-static const char *board_name(void) { return board_pw4() ? "Kindle Paperwhite 4" : "Kindle Paperwhite 3"; }
++static int board_kt3(void) {
++    static int is_kt3 = -1;
++    if (is_kt3 >= 0) return is_kt3;
++    is_kt3 = 0;
++    FILE *f = fopen("/proc/device-tree/compatible", "rb");
++    if (!f) return is_kt3;
++    char compatible[256] = {0};
++    size_t length = fread(compatible, 1, sizeof compatible - 1, f);
++    fclose(f);
++    for (size_t i = 0; i < length; i += strlen(compatible + i) + 1) {
++        if (strcmp(compatible + i, "amzn,heisenberg") == 0) {
++            is_kt3 = 1;
++            break;
++        }
++    }
++    return is_kt3;
++}
++
++static const char *board_name(void) {
++    if (board_kt3()) return "Kindle Basic 8";
++    return board_pw4() ? "Kindle Paperwhite 4" : "Kindle Paperwhite 3";
++}
+ static const char *board_cpu(void) { return board_pw4() ? "i.MX6 SoloLite Lite" : "i.MX6 SoloLite"; }
+ 
+ /* The first directory that exists, so one image works on both. */
+@@ -38,6 +59,7 @@ static const char *light_dir(void) {
+     return board_dir(d);
+ }
+ static const char *battery_dir(void) {
++    if (board_kt3()) return "/sys/class/power_supply/bd7181x_bat/";
+     static const char *const d[] = {"/sys/class/power_supply/max77696-battery/", "/sys/class/power_supply/bd71827_bat/", 0};
+     return board_dir(d);
+ }
+diff --git a/src/ui/eink.h b/src/ui/eink.h
+index 5d09ccc..7cbde4c 100644
+--- a/src/ui/eink.h
++++ b/src/ui/eink.h
+@@ -77,6 +77,8 @@ static unsigned wf_board(int wf, int full) {
+ 
+ static int fbfd = -1, W, H, PITCH;
+ static unsigned char *fb;
++static unsigned char *panel;
++static int panel_w, panel_h, panel_pitch;
+ static unsigned marker;
+ 
+ static void wait_last_update(void);
+@@ -101,7 +103,22 @@ static int fb_open(void) {
+     W = v.xres; H = v.yres; PITCH = f.line_length;
+     unsigned char *m = mmap(0, f.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
+     if (m == MAP_FAILED) return -1;
+-    fb = m + v.yoffset * PITCH;
++    fb = m + v.yoffset * PITCH + v.xoffset;
++    if (board_kt3()) {
++        if (W != 600 || H != 800 || v.rotate != 3 || v.grayscale != 1) {
++            fprintf(stderr, "unexpected KT3 framebuffer mode\n");
++            return -1;
++        }
++        panel = fb;
++        panel_w = W;
++        panel_h = H;
++        panel_pitch = PITCH;
++        // Keep the existing app layouts and map their canvas to the KT3 panel.
++        W = PITCH = 1072;
++        H = 1448;
++        fb = calloc((size_t)PITCH, H);
++        if (!fb) return -1;
++    }
+     /* leave the panel idle for whichever app draws next */
+     static int hooked;
+     if (!hooked) { hooked = 1; atexit(wait_last_update); }
+@@ -125,24 +142,42 @@ static const char *app_name(void) {
+  * reused the same few numbers. Starting from the pid keeps them apart (FBInk
+  * does the same). */
+ static unsigned next_marker(void) {
+-    if (!marker && board_pw4()) marker = ((unsigned)getpid() & 0xFFFFFu) << 10; /* the PW3 counts from 1, as it always has */
++    if (!marker && (board_pw4() || board_kt3())) marker = ((unsigned)getpid() & 0xFFFFFu) << 10; /* the PW3 counts from 1, as it always has */
+     if (++marker == 0) marker = 1;
+     return marker;
+ }
+ 
++/* Map the logical update region to the panel and blit those pixels only. */
++static struct mxcfb_rect panel_region(int x, int y, int w, int h) {
++    if (!panel) return (struct mxcfb_rect){y, x, w, h};
++
++    int left = (x * panel_w + W - 1) / W;
++    int top = (y * panel_h + H - 1) / H;
++    int right = ((x + w) * panel_w + W - 1) / W;
++    int bottom = ((y + h) * panel_h + H - 1) / H;
++    for (int row = top; row < bottom; row++) {
++        unsigned char *dst = panel + row * panel_pitch;
++        const unsigned char *src = fb + (row * H / panel_h) * PITCH;
++        for (int col = left; col < right; col++) dst[col] = src[col * W / panel_w];
++    }
++    return (struct mxcfb_rect){top, left, right - left, bottom - top};
++}
++
+ /* Sends one update and returns its marker, or 0 if the driver refused it.
+  * The driver can turn an update away for a moment (powering the panel back
+  * up after idling, or its queue full), so a refusal is retried for up to
+  * about a second and a half before giving up. A wrong struct (EINVAL) isn't
+  * retried, since it never works. */
+ static unsigned send_update(int x, int y, int w, int h, int wf, int full) {
++    struct mxcfb_rect region = panel_region(x, y, w, h);
++    if (!region.width || !region.height) return 0;
+     for (int tries = 0;; tries++) {
+         unsigned mk = next_marker();
+         int r;
+         if (board_pw4()) {
+             struct mxcfb_update_data_pw4 u;
+             memset(&u, 0, sizeof u);
+-            u.region = (struct mxcfb_rect){y, x, w, h};
++            u.region = region;
+             u.waveform = wf_board(wf, full);
+             /* REAGL only works as a full update: sent as a partial one, the driver
+              * leaves some pixels as they were, and the last page shows through.
+@@ -154,7 +189,7 @@ static unsigned send_update(int x, int y, int w, int h, int wf, int full) {
+         } else {
+             struct mxcfb_update_data u;
+             memset(&u, 0, sizeof u);
+-            u.region = (struct mxcfb_rect){y, x, w, h};
++            u.region = region;
+             u.waveform = wf;
+             u.mode = full;
+             u.marker = mk;
+diff --git a/src/ui/home.c b/src/ui/home.c
+index 20df1de..5271c16 100644
+--- a/src/ui/home.c
++++ b/src/ui/home.c
+@@ -201,7 +201,7 @@ static void draw_home(int flash) {
+     draw_clock();
+     ornament(RULE_Y);
+     for (int i = 0; i < napps; i++) draw_app(&apps[i]);
+-    draw_slider();
++    if (!board_kt3()) draw_slider();
+     time_t now = time(0);
+     text_center(&f_hand, 46, W / 2, H - 82, footers[(now / 86400) % (sizeof footers / sizeof *footers)], 0x50);
+     if (flash) flip_flash(); else flip();
+@@ -267,7 +267,7 @@ int main(int argc, char **argv) {
+         }
+         if (e.type == EV_DOWN) {
+             drag = over = -1;
+-            if (hit(slider_r, e.x, e.y)) { set_light_from(e.x); draw_slider(); refresh(slider_r.x, slider_r.y, slider_r.w, slider_r.h, WF_A2, 0, 0); continue; }
++            if (!board_kt3() && hit(slider_r, e.x, e.y)) { set_light_from(e.x); draw_slider(); refresh(slider_r.x, slider_r.y, slider_r.w, slider_r.h, WF_A2, 0, 0); continue; }
+             drag = app_at(e.x, e.y);
+             for (int i = 0; i < napps; i++)
+                 if (hit(apps[i].r, e.x, e.y)) {
+@@ -278,7 +278,7 @@ int main(int argc, char **argv) {
+             continue;
+         }
+         if (e.type != EV_TAP) continue;
+-        if (hit(slider_r, e.x, e.y)) {
++        if (!board_kt3() && hit(slider_r, e.x, e.y)) {
+             set_light_from(e.ux);
+             draw_slider();
+             refresh(slider_r.x, slider_r.y, slider_r.w, slider_r.h, WF_GL16, 0, 0);
